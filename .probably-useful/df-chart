@@ -1,135 +1,72 @@
 #!/usr/bin/env bash
-# ...
+# Disk usage as a bar chart. Args: m (megs), t (ters), default gigs.
+# Per-row work uses bash builtins only: forks are slow, especially in Git Bash.
 
 df_input() {
-		block=1g unit=gigs
-		[[ $1 = m ]] && { block=1m unit=megs; }
-		[[ $1 = t ]] && { block=1t unit=ters; }
-		{
-		 2>/dev/null \
-		 df  -B$block -T  -x{fuse.sshfs,overlay,devtmpfs,tmpfs} | grep -v -e /snap/ -e Filesystem
-		} | sort -u -k 3nr,3 -k2,2
-		#| sort -k 6n
+	local block=1g
+	[[ $1 = m ]] && block=1m
+	[[ $1 = t ]] && block=1t
+	# source last: on Windows it can contain spaces (C:/Program Files/Git)
+	2>/dev/null \
+	df -B$block --output=fstype,size,used,avail,pcent,target,source \
+	   -x{fuse.sshfs,overlay,devtmpfs,tmpfs} \
+	| { read -r; grep -v -e /snap/; } \
+	| sort -u -k 2nr,2 -k1,1
 }
 
+# device -> label, partlabel or mountpoint; one lsblk call for all devices
+declare -A labels
+if type lsblk &>/dev/null; then
+	while read -r line; do
+		NAME= LABEL= PARTLABEL= MOUNTPOINT=
+		eval "$line"
+		l=${LABEL:-${PARTLABEL:-$MOUNTPOINT}}
+		[[ -n $l ]] && labels[$NAME]=$l
+	done < <(lsblk -pPno NAME,LABEL,PARTLABEL,MOUNTPOINT 2>/dev/null)
+fi
 
-cols() {
-	local out=60
-	if [[ -n $COLUMNS ]]; then
-		out=$COLUMNS
-	elif type tput &>/dev/null; then
-		out=$(tput cols)
-	fi
-
-	if [[ $out -gt 120 ]]; then
-		out=120; fi
-	echo $out
+# round like 3725 -> 3700, 457 -> 450, 23 -> 20, 27 -> 27; 0 shown as O
+round() {
+	local -n _n=$1
+	if (( _n > 999 )); then (( _n = _n / 100 * 100 )); fi
+	if (( _n > 99 ));  then (( _n = _n / 10 * 10 )); fi
+	if (( _n > 9 && _n % 10 < 4 )); then (( _n -= _n % 10 )); fi
+	_n=${_n//0/O}
 }
 
-label() {
-	local devpath=${1-/dev/sda}
-	local type=$2
-
-	if [[ $type = nfs ]]; then
-		echo $devpath
-		return
-	fi
-
-	label=$(lsblk -no label $devpath)
-	if [[ -z $label ]]; then
-		label=$(lsblk -no partlabel $devpath)
-	fi
-	if [[ -z $label ]]; then
-		label=$(lsblk -no mountpoint $devpath)
-	fi
-	if [[ -z $label ]]; then
-		echo $devpath
-	else
-		echo $label
-	fi
-}
-
-block=─
 block=▆
-bar() {
-	local n=$1 replace=${2:-:} last=${3:-\&}
-	#printf "%0${n}d" 0 | tr '0' "$replace"
-	printf "%0${n}d" 0 | sed "s/0/$replace/g; s/.$/$last/"
-}
-
-
-
-#l_name=20
-#l_mount=15
-#l_size=7
-#l_left=7
-#l_percent=3
-#
-#if [[ $1 = m ]]; then
-#	l_name=20
-#	l_mount=16
-#	l_size=10
-#	l_left=10
-#fi
-
-
-#width_text=$(( l_name + l_size + l_left + l_percent + l_mount + 4))
-#width_bar=$( echo "scale=3; (`cols` -$width_text -2 )" | bc )
-#bar_end=$( echo "scale=3; (`cols` -$width_text -2 -1 -3 -2)" | bc )
-
-
-printf "%s" `echo -n -e "\e[0m"`
-#printf "%${l_name}s %-${l_mount}s %-${l_size}s%-${l_left}s %-${l_percent}s ...%s...\n" fs mp size left use% "`bar $bar_end ' '`"
+printf '\e[0m'
 
 {
 echo "fsþmpþsizeþleftþuse%þ..."
-# shellcheckignore SC2034
-while read fs type gigs used left use mounted; do
-	if [[ $? -ne 0 ]]; then
-		echo FAIL: $fs
+while read -r type gigs used left use mounted fs; do
+	use=${use%\%}
+
+	# bar: n-1 blocks and an end mark, at least the end mark
+	n=$(( 24 * use / 100 ))
+	(( n < 1 )) && n=1
+	printf -v _bar '%*s' $(( n - 1 )) ''
+	_bar=${_bar// /$block}▖
+
+	code=
+	if   (( use > 99 )); then code=196
+	elif (( use > 98 )); then code=204
+	elif (( use > 88 )); then code=136
+	elif (( use > 78 )); then code=100
+	elif (( use > 68 )); then code=108
+	elif (( use > 58 )); then code=64
+	elif (( use > 48 )); then code=41
+	elif (( use > 0 ));  then code=36
 	fi
-	use=${use%%%}
+	[[ -n $code ]] && _bar=$'\e[38;05;'"${code}m$_bar"$'\e[0m'
 
-	#width_bar=$( echo "scale=3; (`cols`)/100 * $use" | bc )
-	#width_bar=${width_bar/.*/} # strip comma
-	#[[ -z $width_bar ]] && width_bar=0
-	#
-	width_bar=24
+	_l=$fs
+	[[ $type != nfs && -n ${labels[$fs]} ]] && _l=${labels[$fs]}
+	_l=${_l// /_} # keep labels one word
 
-	width_bar=$(( 24 * use/100 ))
+	round gigs
+	round left
 
-	_l=`label $fs $type`
-	_mp=${mounted:0:15}
-	_bar=`bar $width_bar "$block" "▖"`
-	__bar=$_bar
-
-	# bar colors
-	if [[ $use -gt 0  ]]; then code=36  __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 48 ]]; then code=41  __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 58 ]]; then code=64  __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 68 ]]; then code=108 __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 78 ]]; then code=100 __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 88 ]]; then code=136 __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 98 ]]; then code=204 __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-	if [[ $use -gt 99 ]]; then code=196 __bar=$( printf "%5s" `echo -n -e "\e[38;05;${code}m $_bar\e[0m"`);fi
-
-	# rounder numbers
-	if [[ $gigs -gt 999 ]]; then gigs=$(( gigs /100 *100 )); fi
-	if [[ $gigs -gt 99 ]];  then gigs=$(( gigs /10 *10 )); fi
-	if [[ $gigs -gt 9 ]];   then [[ $((gigs % 10)) -lt 4 ]] && gigs=$(( gigs - gigs%10 )); fi
-
-	if [[ $left -gt 999 ]]; then left=$(( left /100 *100 )); fi
-	if [[ $left -gt 99 ]];  then left=$(( left /10 *10 )); fi
-	if [[ $left -gt 9 ]];   then [[ $((left % 10)) -lt 4 ]] && left=$(( left - left%10 )); fi
-
-	gigs=${gigs//0/O}
-	left=${left//0/O}
-
-	##printf "%${l_name}s %-${l_mount}s %-${l_size}s%-${l_left}s %-${l_percent}s %s\n" \
-	##	$_l $_mp $gigs $left $use $__bar
-	echo "$_lþ$_mpþ$gigsþ$leftþ$useþ$__bar"
-
+	echo "$_lþ${mounted:0:15}þ$gigsþ$leftþ$useþ$_bar"
 done < <(df_input "$@")
 } | column -R 1 -tsþ
-
-
